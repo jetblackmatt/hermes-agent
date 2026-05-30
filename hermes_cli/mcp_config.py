@@ -165,12 +165,17 @@ def _apply_mcp_preset(
 # ─── Discovery (temporary connect) ───────────────────────────────────────────
 
 def _probe_single_server(
-    name: str, config: dict, connect_timeout: float = 30
+    name: str, config: dict, connect_timeout: float | None = None
 ) -> List[Tuple[str, str]]:
     """Temporarily connect to one MCP server, list its tools, disconnect.
 
     Returns list of ``(tool_name, description)`` tuples.
     Raises on connection failure.
+
+    When no explicit ``connect_timeout`` is passed, honor the server's
+    configured ``timeout`` from config.yaml instead of silently using the
+    historical 30s/40s probe defaults. This matters for interactive OAuth
+    flows, where the human/browser round trip can easily exceed 40 seconds.
     """
     from tools.mcp_tool import (
         _ensure_mcp_loop,
@@ -178,6 +183,12 @@ def _probe_single_server(
         _connect_server,
         _stop_mcp_loop,
     )
+
+    if connect_timeout is None:
+        try:
+            connect_timeout = float(config.get("timeout", 30))
+        except Exception:
+            connect_timeout = 30.0
 
     _ensure_mcp_loop()
 
@@ -682,6 +693,11 @@ def cmd_mcp_login(args):
         else:
             _success("Authenticated (server reported no tools)")
     except Exception as exc:
+        if _oauth_tokens_present(name):
+            _warning(f"OAuth token acquired, but post-auth server probe failed: {exc}")
+            _success("Authenticated — token saved successfully")
+            _info("If Wix tools still misbehave, run `hermes mcp test wix` in a fresh session.")
+            return
         _error(f"Authentication failed: {exc}")
 
 

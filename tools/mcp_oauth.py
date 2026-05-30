@@ -92,6 +92,10 @@ class OAuthNonInteractiveError(RuntimeError):
 # Port used by the most recent build_oauth_auth() call.  Exposed so that
 # tests can verify the callback server and the redirect_uri share a port.
 _oauth_port: int | None = None
+_oauth_result: dict[str, Any] | None = None
+_oauth_server: HTTPServer | None = None
+_oauth_event: threading.Event | None = None
+_oauth_result_file: Path | None = None
 
 
 # Skip tokens accepted at the paste prompt — exit OAuth without auth.
@@ -160,6 +164,38 @@ def _can_open_browser() -> bool:
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         return True
     return False
+
+
+def _try_open_browser(authorization_url: str, *, timeout: float = 2.0) -> bool | None:
+    """Attempt to open a browser without blocking the OAuth flow indefinitely.
+
+    Returns True/False when the browser launcher returns promptly, or None when
+    the launcher appears hung and Hermes should continue the OAuth flow anyway.
+    This covers WSL launchers that successfully open the Windows browser but do
+    not return control to the Python caller.
+    """
+    result: dict[str, Any] = {"opened": None, "error": None}
+    done = threading.Event()
+
+    def _target() -> None:
+        try:
+            result["opened"] = webbrowser.open(authorization_url)
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_target, name="oauth-browser-open", daemon=True).start()
+    if not done.wait(timeout):
+        logger.warning(
+            "Browser launcher did not return within %.1fs; continuing OAuth flow while it finishes in the background",
+            timeout,
+        )
+        return None
+
+    if result["error"] is not None:
+        raise result["error"]
+    return bool(result["opened"])
 
 
 def _read_json(path: Path) -> dict | None:
@@ -353,26 +389,74 @@ class HermesTokenStorage:
 # ---------------------------------------------------------------------------
 
 
-def _make_callback_handler() -> tuple[type, dict]:
+def _make_callback_handler() -> tuple[type, dict, threading.Event]:
     """Create a per-flow callback HTTP handler class with its own result dict.
 
-    Returns ``(HandlerClass, result_dict)`` where *result_dict* is a mutable
+    Returns ``(HandlerClass, result_dict, event)`` where *result_dict* is a mutable
     dict that the handler writes ``auth_code`` and ``state`` into when the
     OAuth redirect arrives.  Each call returns a fresh pair so concurrent
     flows don't stomp on each other.
     """
     result: dict[str, Any] = {"auth_code": None, "state": None, "error": None}
+    event = threading.Event()
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            params = parse_qs(urlparse(self.path).query)
+            parsed = urlparse(self.path)
+            params = parse_qs(parsed.query)
             code = params.get("code", [None])[0]
             state = params.get("state", [None])[0]
             error = params.get("error", [None])[0]
 
+            # Browsers often make a second request immediately after the real
+            # OAuth redirect (for example ``/favicon.ico`` or a blank reload).
+            # Those follow-up GETs carry no query params; if we overwrite the
+            # captured callback with ``None`` values, the waiting OAuth flow
+            # times out even though the real redirect already arrived.
+            has_oauth_payload = bool(code or state or error)
+            if not has_oauth_payload:
+                logger.debug("Ignoring non-OAuth callback request path=%s", parsed.path)
+                self.send_response(204)
+                self.end_headers()
+                return
+
+            if result.get("auth_code") is not None or result.get("error") is not None:
+                logger.debug(
+                    "Ignoring duplicate OAuth callback request path=%s code=%s state=%s error=%s",
+                    parsed.path,
+                    bool(code),
+                    bool(state),
+                    error,
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(
+                    (
+                        "<html><body><h2>Authorization Already Received</h2>"
+                        "<p>You can close this tab and return to Hermes.</p></body></html>"
+                    ).encode()
+                )
+                return
+
             result["auth_code"] = code
             result["state"] = state
             result["error"] = error
+            if _oauth_result_file is not None:
+                try:
+                    _oauth_result_file.write_text(
+                        json.dumps({"auth_code": code, "state": state, "error": error}),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    logger.exception("Failed to persist OAuth callback payload")
+            logger.warning(
+                "OAuth callback handler received code=%s state=%s error=%s",
+                bool(code),
+                bool(state),
+                error,
+            )
+            event.set()
 
             body = (
                 "<html><body><h2>Authorization Successful</h2>"
@@ -389,7 +473,36 @@ def _make_callback_handler() -> tuple[type, dict]:
         def log_message(self, fmt: str, *args: Any) -> None:
             logger.debug("OAuth callback: %s", fmt % args)
 
-    return _Handler, result
+    return _Handler, result, event
+
+
+def _ensure_callback_server_started() -> tuple[dict, threading.Event]:
+    """Ensure the localhost OAuth callback listener is running early."""
+    global _oauth_server, _oauth_result, _oauth_event, _oauth_result_file
+
+    if _oauth_port is None:
+        raise RuntimeError(
+            "OAuth callback port not set — build_oauth_auth must be called "
+            "before starting the callback server"
+        )
+
+    if _oauth_server is not None and _oauth_result is not None and _oauth_event is not None:
+        return _oauth_result, _oauth_event
+
+    _oauth_result_file = _get_token_dir() / f".{os.getpid()}_oauth_callback.json"
+    try:
+        _oauth_result_file.unlink(missing_ok=True)
+    except Exception:
+        logger.exception("Failed to clear stale OAuth callback file")
+
+    handler_cls, result, event = _make_callback_handler()
+    server = HTTPServer(("127.0.0.1", _oauth_port), handler_cls)
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    server_thread.start()
+    _oauth_server = server
+    _oauth_result = result
+    _oauth_event = event
+    return result, event
 
 
 # ---------------------------------------------------------------------------
@@ -403,6 +516,14 @@ async def _redirect_handler(authorization_url: str) -> None:
     Opens the browser automatically when possible; always prints the URL
     as a fallback for headless/SSH/gateway environments.
     """
+    if _oauth_port is not None:
+        try:
+            _ensure_callback_server_started()
+        except OSError:
+            # If the port is already occupied, let the callback wait path deal
+            # with it instead of failing before the URL is even shown.
+            pass
+
     msg = (
         f"\n  MCP OAuth: authorization required.\n"
         f"  Open this URL in your browser:\n\n"
@@ -437,11 +558,16 @@ async def _redirect_handler(authorization_url: str) -> None:
 
     if _can_open_browser():
         try:
-            opened = webbrowser.open(authorization_url)
-            if opened:
+            opened = _try_open_browser(authorization_url)
+            if opened is True:
                 print("  (Browser opened automatically.)\n", file=sys.stderr)
-            else:
+            elif opened is False:
                 print("  (Could not open browser — please open the URL manually.)\n", file=sys.stderr)
+            else:
+                print(
+                    "  (Browser launch is still in progress — continuing OAuth flow without waiting.)\n",
+                    file=sys.stderr,
+                )
         except Exception:
             print("  (Could not open browser — please open the URL manually.)\n", file=sys.stderr)
     else:
@@ -474,13 +600,10 @@ async def _wait_for_callback() -> tuple[str, str | None]:
             "before _wait_for_oauth_callback"
         )
 
-    # The callback server is already running (started in build_oauth_auth).
-    # We just need to poll for the result.
-    handler_cls, result = _make_callback_handler()
+    global _oauth_server, _oauth_result, _oauth_event, _oauth_result_file
 
-    # Start a temporary server on the known port
     try:
-        server = HTTPServer(("127.0.0.1", _oauth_port), handler_cls)
+        result, callback_event = _ensure_callback_server_started()
     except OSError:
         # Port already in use — the server from build_oauth_auth is running.
         # Fall back to polling the server started by build_oauth_auth.
@@ -488,9 +611,6 @@ async def _wait_for_callback() -> tuple[str, str | None]:
             "OAuth callback timed out — could not bind callback port. "
             "Complete the authorization in a browser first, then retry."
         )
-
-    server_thread = threading.Thread(target=server.handle_request, daemon=True)
-    server_thread.start()
 
     # Optional paste-fallback thread: only on interactive TTYs. Reads one
     # line from stdin and writes the parsed code/state into the shared
@@ -511,16 +631,54 @@ async def _wait_for_callback() -> tuple[str, str | None]:
         paste_thread.start()
 
     timeout = 300.0
-    poll_interval = 0.5
+    poll_interval = 0.2
     elapsed = 0.0
     try:
         while elapsed < timeout:
+            if _oauth_result_file is not None and _oauth_result_file.exists():
+                try:
+                    persisted = json.loads(_oauth_result_file.read_text(encoding="utf-8"))
+                    result.update(
+                        {
+                            "auth_code": persisted.get("auth_code"),
+                            "state": persisted.get("state"),
+                            "error": persisted.get("error"),
+                        }
+                    )
+                    logger.warning(
+                        "OAuth callback file observed after %.1fs; code=%s state=%s error=%s",
+                        elapsed,
+                        bool(result.get("auth_code")),
+                        bool(result.get("state")),
+                        result.get("error"),
+                    )
+                    break
+                except Exception:
+                    logger.exception("Failed to read persisted OAuth callback payload")
             if result["auth_code"] is not None or result["error"] is not None:
+                logger.warning(
+                    "OAuth callback polling observed result after %.1fs; code=%s state=%s error=%s",
+                    elapsed,
+                    bool(result.get("auth_code")),
+                    bool(result.get("state")),
+                    result.get("error"),
+                )
                 break
             await asyncio.sleep(poll_interval)
             elapsed += poll_interval
     finally:
-        server.server_close()
+        if _oauth_server is not None:
+            _oauth_server.shutdown()
+            _oauth_server.server_close()
+        _oauth_server = None
+        _oauth_result = None
+        _oauth_event = None
+        if _oauth_result_file is not None:
+            try:
+                _oauth_result_file.unlink(missing_ok=True)
+            except Exception:
+                logger.exception("Failed to remove OAuth callback payload file")
+        _oauth_result_file = None
 
     if result["error"] == _USER_SKIPPED_SENTINEL:
         raise OAuthNonInteractiveError("user_skipped")

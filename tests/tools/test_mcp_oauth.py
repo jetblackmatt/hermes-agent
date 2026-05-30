@@ -6,6 +6,8 @@ import stat
 import sys
 from io import BytesIO
 from unittest.mock import patch, MagicMock
+import threading
+import time
 
 import pytest
 
@@ -23,6 +25,7 @@ from tools.mcp_oauth import (
     _make_callback_handler,
     _redirect_handler,
     _paste_callback_reader,
+    _try_open_browser,
 )
 
 
@@ -283,7 +286,7 @@ class TestRedirectHandlerSshHint:
         monkeypatch.delenv("SSH_CLIENT", raising=False)
         monkeypatch.delenv("SSH_TTY", raising=False)
         monkeypatch.setattr(mco, "_can_open_browser", lambda: True)
-        monkeypatch.setattr("webbrowser.open", lambda url, **kw: True)
+        monkeypatch.setattr(mco, "_try_open_browser", lambda url: True)
 
         self._run(_redirect_handler("https://example.com/auth"))
 
@@ -300,6 +303,58 @@ class TestRedirectHandlerSshHint:
 
         err = capsys.readouterr().err
         assert "ssh -N -L" not in err
+
+    def test_redirect_handler_continues_when_browser_launcher_hangs(self, monkeypatch, capsys):
+        import tools.mcp_oauth as mco
+        monkeypatch.setattr(mco, "_oauth_port", 49203)
+        monkeypatch.delenv("SSH_CLIENT", raising=False)
+        monkeypatch.delenv("SSH_TTY", raising=False)
+        monkeypatch.setattr(mco, "_can_open_browser", lambda: True)
+        monkeypatch.setattr(mco, "_try_open_browser", lambda url: None)
+
+        started = time.perf_counter()
+        self._run(_redirect_handler("https://example.com/auth"))
+        elapsed = time.perf_counter() - started
+
+        err = capsys.readouterr().err
+        assert "Browser launch is still in progress" in err
+        assert elapsed < 1.0
+
+
+class TestTryOpenBrowser:
+    def test_returns_true_when_browser_launcher_returns_true(self, monkeypatch):
+        monkeypatch.setattr("webbrowser.open", lambda url: True)
+        assert _try_open_browser("https://example.com/auth", timeout=0.1) is True
+
+    def test_returns_false_when_browser_launcher_returns_false(self, monkeypatch):
+        monkeypatch.setattr("webbrowser.open", lambda url: False)
+        assert _try_open_browser("https://example.com/auth", timeout=0.1) is False
+
+    def test_raises_when_browser_launcher_raises(self, monkeypatch):
+        def _boom(url):
+            raise RuntimeError("no browser")
+
+        monkeypatch.setattr("webbrowser.open", _boom)
+        with pytest.raises(RuntimeError, match="no browser"):
+            _try_open_browser("https://example.com/auth", timeout=0.1)
+
+    def test_returns_none_when_browser_launcher_hangs(self, monkeypatch):
+        release = threading.Event()
+
+        def _hang(url):
+            release.wait(1.0)
+            return True
+
+        monkeypatch.setattr("webbrowser.open", _hang)
+        started = time.perf_counter()
+        try:
+            result = _try_open_browser("https://example.com/auth", timeout=0.05)
+        finally:
+            release.set()
+        elapsed = time.perf_counter() - started
+
+        assert result is None
+        assert elapsed < 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -346,8 +401,8 @@ class TestCallbackHandlerIsolation:
     """Verify concurrent OAuth flows don't share state."""
 
     def test_independent_result_dicts(self):
-        _, result_a = _make_callback_handler()
-        _, result_b = _make_callback_handler()
+        _, result_a, _ = _make_callback_handler()
+        _, result_b, _ = _make_callback_handler()
 
         result_a["auth_code"] = "code_A"
         result_b["auth_code"] = "code_B"
@@ -356,8 +411,9 @@ class TestCallbackHandlerIsolation:
         assert result_b["auth_code"] == "code_B"
 
     def test_handler_writes_to_own_result(self):
-        HandlerClass, result = _make_callback_handler()
+        HandlerClass, result, event = _make_callback_handler()
         assert result["auth_code"] is None
+        assert not event.is_set()
 
         # Simulate a GET request
         handler = HandlerClass.__new__(HandlerClass)
@@ -370,9 +426,10 @@ class TestCallbackHandlerIsolation:
 
         assert result["auth_code"] == "test123"
         assert result["state"] == "mystate"
+        assert event.is_set()
 
     def test_handler_captures_error(self):
-        HandlerClass, result = _make_callback_handler()
+        HandlerClass, result, event = _make_callback_handler()
 
         handler = HandlerClass.__new__(HandlerClass)
         handler.path = "/callback?error=access_denied"
@@ -384,6 +441,34 @@ class TestCallbackHandlerIsolation:
 
         assert result["auth_code"] is None
         assert result["error"] == "access_denied"
+        assert event.is_set()
+
+    def test_handler_ignores_follow_up_request_without_oauth_params(self):
+        HandlerClass, result, event = _make_callback_handler()
+
+        handler = HandlerClass.__new__(HandlerClass)
+        handler.path = "/callback?code=test123&state=mystate"
+        handler.wfile = BytesIO()
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        handler.do_GET()
+
+        assert result["auth_code"] == "test123"
+        assert result["state"] == "mystate"
+        assert event.is_set()
+
+        follow_up = HandlerClass.__new__(HandlerClass)
+        follow_up.path = "/favicon.ico"
+        follow_up.wfile = BytesIO()
+        follow_up.send_response = MagicMock()
+        follow_up.send_header = MagicMock()
+        follow_up.end_headers = MagicMock()
+        follow_up.do_GET()
+
+        assert result["auth_code"] == "test123"
+        assert result["state"] == "mystate"
+        assert result["error"] is None
 
 
 # ---------------------------------------------------------------------------
