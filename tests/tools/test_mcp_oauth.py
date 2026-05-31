@@ -568,6 +568,18 @@ def test_build_client_metadata_with_secret_is_confidential():
     assert md.token_endpoint_auth_method == "client_secret_post"
 
 
+def test_build_client_metadata_uses_configured_redirect_host():
+    """redirect_host overrides the default 127.0.0.1 callback host."""
+    pytest.importorskip("mcp")
+    from tools.mcp_oauth import _build_client_metadata, _configure_callback_port
+
+    cfg = {"redirect_host": "localhost", "redirect_port": 8787}
+    _configure_callback_port(cfg)
+    md = _build_client_metadata(cfg)
+    assert md.redirect_uris
+    assert str(list(md.redirect_uris)[0]) == "http://localhost:8787/callback"
+
+
 def test_configure_callback_port_picks_free_port():
     """_configure_callback_port(0) picks a free port in the ephemeral range."""
     from tools.mcp_oauth import _configure_callback_port
